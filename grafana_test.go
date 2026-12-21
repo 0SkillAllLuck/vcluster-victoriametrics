@@ -20,38 +20,47 @@ import (
 
 func TestAdminRetention(t *testing.T) {
 	for _, tt := range []struct {
-		role        string
-		serverAdmin bool
-		want        int
+		name, role, orgs             string
+		serverAdmin, remove, wantErr bool
 	}{
-		{"Editor", false, 1}, {"Viewer", false, 1}, {"Admin", false, 0}, {"Editor", true, 0},
+		{name: "editor", role: "Editor", orgs: `[{"orgId":2,"role":"Admin"},{"orgId":1,"role":"Editor"}]`, remove: true},
+		{name: "viewer", role: "Viewer", orgs: `[{"orgId":1,"role":"Viewer"}]`, remove: true},
+		{name: "platform admin", role: "Admin"},
+		{name: "server admin", role: "Editor", serverAdmin: true},
+		{name: "promoted after listing", role: "Editor", orgs: `[{"orgId":1,"role":"Admin"}]`},
+		{name: "already removed", role: "Editor", orgs: `[{"orgId":2,"role":"Editor"}]`},
+		{name: "role lookup failed", role: "Editor", wantErr: true},
+		{name: "missing role", role: "Editor", orgs: `[{"orgId":1}]`, wantErr: true},
 	} {
-		t.Run(fmt.Sprintf("%s/serverAdmin=%t", tt.role, tt.serverAdmin), func(t *testing.T) {
-			removed := 0
+		t.Run(tt.name, func(t *testing.T) {
+			removed := false
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				var result string
 				switch r.Method + " " + r.URL.Path {
 				case "GET /orgs/1/users":
-					if _, err := fmt.Fprintf(w, `[{"userId":3,"login":"bob","role":%q},{"userId":4,"login":"other","role":"Editor"}]`, tt.role); err != nil {
-						t.Error(err)
-					}
+					result = fmt.Sprintf(`[{"userId":3,"login":"bob","role":%q},{"userId":4,"login":"other","role":"Editor"}]`, tt.role)
 				case "GET /users/3":
-					if _, err := fmt.Fprintf(w, `{"id":3,"login":"bob","isGrafanaAdmin":%t}`, tt.serverAdmin); err != nil {
-						t.Error(err)
+					result = fmt.Sprintf(`{"id":3,"login":"bob","isGrafanaAdmin":%t}`, tt.serverAdmin)
+				case "GET /users/3/orgs":
+					if tt.orgs == "" {
+						w.WriteHeader(http.StatusServiceUnavailable)
+						return
 					}
+					result = tt.orgs
 				case "DELETE /orgs/1/users/3":
-					removed++
+					removed = true
 				default:
 					t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+				}
+				if _, err := io.WriteString(w, result); err != nil {
+					t.Error(err)
 				}
 			}))
 			g := grafana{base: srv.URL}
 			err := g.restrictPlatform(t.Context(), map[string]bool{"bob": true})
 			srv.Close()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if removed != tt.want {
-				t.Fatalf("platform removals for %v: %d", tt, removed)
+			if (err != nil) != tt.wantErr || removed != tt.remove {
+				t.Fatalf("removed=%t, err=%v, want removed=%t, error=%t", removed, err, tt.remove, tt.wantErr)
 			}
 		})
 	}
@@ -248,6 +257,8 @@ func TestProvisionFailureStillRemovesPlatform(t *testing.T) {
 			result = `[{"login":"bob","userId":3,"role":"Editor"}]`
 		case "GET /users/3":
 			result = `{"login":"bob","id":3}`
+		case "GET /users/3/orgs":
+			result = `[{"orgId":1,"role":"Editor"}]`
 		case "DELETE /orgs/1/users/3":
 			removed = true
 		case "GET /datasources/uid/tenant-victorialogs":
@@ -318,6 +329,8 @@ func TestGatewayFailureStillRevokesAccess(t *testing.T) {
 					result = `[{"login":"bob","userId":3,"role":"Editor"}]`
 				case "GET /users/3":
 					result = `{"login":"bob","id":3}`
+				case "GET /users/3/orgs":
+					result = `[{"orgId":1,"role":"Editor"}]`
 				case "DELETE /orgs/1/users/3":
 					platformRemoved = true
 				case "GET /orgs":

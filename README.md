@@ -71,6 +71,10 @@ restarts and volume use. Users with multiple tenants can switch organizations.
 non-admin membership in organizations with the reserved `vCluster / ` prefix.
 Named users lose non-admin membership in platform organization 1. Existing
 platform Admins and Grafana server administrators retain platform access.
+Complete platform promotions before enabling sync. The companion rechecks
+the organization role before removal, but Grafana cannot make the check
+and removal atomic.
+
 Use a trusted auth proxy that verifies the login, strips incoming identity
 headers and disables automatic signup. The companion pre-creates new users
 directly in their tenant with a random password and a placeholder email.
