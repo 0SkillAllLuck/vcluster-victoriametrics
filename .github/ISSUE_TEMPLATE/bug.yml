@@ -1,0 +1,24 @@
+name: Bug report
+description: Report unexpected plugin, Grafana or gateway behavior.
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Use [private reporting](https://github.com/0SkillAllLuck/vcluster-victoriametrics/security/advisories/new) for security concerns. Remove credentials and tenant data.
+  - type: textarea
+    attributes:
+      label: Versions and configuration
+      description: Include the plugin commit or image digest, vCluster version, enabled signals and relevant backend versions.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Steps to reproduce
+      description: Use synthetic names and data. Do not attach kubeconfigs or Secrets.
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Expected and observed behavior
+    validations:
+      required: true

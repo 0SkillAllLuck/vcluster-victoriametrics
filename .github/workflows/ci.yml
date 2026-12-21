@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  merge_group:
+    types: [checks_requested]
+  workflow_dispatch:
+  schedule:
+    - cron: '17 5 * * 1'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: ${{ github.event_name == 'pull_request' && '0' || '1' }}
+
+      - name: Check DCO sign-offs
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+        run: |
+          commits=$(git rev-list --no-merges "$BASE..$HEAD_SHA")
+          for commit in $commits; do
+            author=$(git show -s --format='%an <%ae>' "$commit")
+            if [[ "$PR_AUTHOR" == 'dependabot[bot]' && "$author" == 'dependabot[bot] <49699333+dependabot[bot]@users.noreply.github.com>' ]]; then
+              continue
+            fi
+            if ! git show -s --format='%(trailers:key=Signed-off-by,valueonly)' "$commit" | grep -Fxi -- "$author" >/dev/null; then
+              echo "::error::Missing author sign-off on $commit. See CONTRIBUTING.md."
+              exit 1
+            fi
+          done
+
+      # Keep the required check present even on documentation-only changes.
+      - name: Identify documentation and image changes on PRs
+        id: changes
+        if: github.event_name == 'pull_request'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if git diff --quiet "$BASE" HEAD -- . ':(exclude)*.md'; then
+            echo 'docs=true' >> "$GITHUB_OUTPUT"
+          elif ! git diff --quiet "$BASE" HEAD -- Dockerfile .dockerignore LICENSE go.mod; then
+            echo 'image=true' >> "$GITHUB_OUTPUT"
+          fi
+
+      - id: setup-go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: steps.changes.outputs.docs != 'true'
+        with:
+          go-version-file: go.mod
+
+      # Only a default-branch run can populate a cache shared by unrelated PRs.
+      - name: Warm the race build cache
+        if: github.event_name == 'schedule' && steps.setup-go.outputs.cache-hit != 'true'
+        run: go test -race -run='^$' -count=1 ./...
+
+      - name: Check module
+        if: steps.changes.outputs.docs != 'true' && github.event_name != 'schedule'
+        run: |
+          go mod tidy -diff
+          go mod verify
+
+      - uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
+        if: steps.changes.outputs.docs != 'true' && github.event_name != 'merge_group' && github.event_name != 'schedule'
+        with:
+          version: v2.16.0
+
+      - name: Test with the race detector
+        if: steps.changes.outputs.docs != 'true' && github.event_name != 'schedule'
+        run: |
+          source .github/grafana-test.sh
+          go test -race -shuffle=on -count=1 ./...
+
+      - name: Check Go advisories
+        if: steps.changes.outputs.docs != 'true'
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+      - name: Validate the native image without publishing
+        if: >-
+          github.event_name == 'workflow_dispatch' || github.event_name == 'merge_group' ||
+          steps.changes.outputs.image == 'true'
+        run: |
+          docker build -t plugin:ci .
+          docker run --rm --read-only --tmpfs /plugins:mode=1777 --entrypoint sh plugin:ci -ec '
+            cp -r /plugin /plugins/vcluster-victoriametrics
+            test -x /plugins/vcluster-victoriametrics/plugin
+            test -r /usr/share/licenses/vcluster-victoriametrics/LICENSE'
