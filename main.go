@@ -29,6 +29,10 @@ func kubeClient(cfg *rest.Config) (*dynamic.DynamicClient, error) {
 }
 
 func main() {
+	if len(os.Args) == 2 && os.Args[1] == "lens" {
+		runLens()
+		return
+	}
 	hostConfig, err := rest.InClusterConfig()
 	if err != nil {
 		log.Fatal(err)

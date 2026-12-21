@@ -72,7 +72,7 @@ func TestRegistration(t *testing.T) {
 }
 
 func virtualClient(objects ...runtime.Object) *fake.FakeDynamicClient {
-	lists := map[schema.GroupVersionResource]string{namespaces: "NamespaceList", secrets: "SecretList"}
+	lists := map[schema.GroupVersionResource]string{namespaces: "NamespaceList", secrets: "SecretList", pods: "PodList"}
 	return fake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), lists, objects...)
 }
 

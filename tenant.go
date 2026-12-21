@@ -39,7 +39,7 @@ var (
 	validName     = regexp.MustCompile("^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
 )
 
-type signals struct{ metrics, logs, traces, traceIngest bool }
+type signals struct{ metrics, logs, traces, traceIngest, lens bool }
 
 // Only literal true in the host release grants access. A missing or malformed flag fails closed.
 func options(hr *unstructured.Unstructured) signals {
@@ -50,6 +50,7 @@ func options(hr *unstructured.Unstructured) signals {
 	traces := enabled("traces")
 	return signals{
 		metrics:     enabled("metrics"),
+		lens:        enabled("metrics") && enabled("lens"),
 		logs:        enabled("logs"),
 		traces:      traces,
 		traceIngest: traces && enabled("traceIngest"),
@@ -179,30 +180,40 @@ func syncTenant(ctx context.Context, host, virtual dynamic.Interface, ns string)
 	}
 	hr, err := host.Resource(releases).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
 	if apierrors.IsNotFound(err) || (err == nil && !isTenant(hr)) {
-		return errors.Join(errors.New("unrecognized host release"), publish(ctx, virtual, nil, nil))
+		_, cleanup := lensRoot(ctx, virtual, false)
+		return errors.Join(errors.New("unrecognized host release"), cleanup, publish(ctx, virtual, nil, nil))
 	}
 	if err != nil {
 		// Namespace opt-outs remain authoritative while release settings are unknown.
 		return errors.Join(errors.New("host release unavailable"), syncCopies(ctx, virtual, nil, nil, signals{metrics: true, traceIngest: true}))
 	}
 	opts := options(hr)
+	var cleanup error
+	if !opts.lens {
+		_, cleanup = lensRoot(ctx, virtual, false)
+	}
 	cred, err := registration(ctx, host, hr, opts)
 	if !opts.any() {
-		return errors.Join(err, publish(ctx, virtual, nil, nil))
+		return errors.Join(cleanup, err, publish(ctx, virtual, nil, nil))
 	}
 	if err != nil {
-		return errors.Join(err, syncCopies(ctx, virtual, nil, nil, opts))
+		return errors.Join(cleanup, err, syncCopies(ctx, virtual, nil, nil, opts))
 	}
 	// The virtual DNS server cannot resolve host-only services.
 	lookup, cancel := context.WithTimeout(ctx, 10*time.Second)
 	ips, err := net.DefaultResolver.LookupHost(lookup, gateway+".")
 	cancel()
 	if err != nil || len(ips) == 0 {
-		return errors.Join(errors.New("query gateway unavailable"), syncCopies(ctx, virtual, nil, nil, opts))
+		return errors.Join(cleanup, errors.New("query gateway unavailable"), syncCopies(ctx, virtual, nil, nil, opts))
 	}
 	base := "http://" + net.JoinHostPort(ips[0], "8427")
 	read, write := workloadData(name, base, opts, cred)
-	return publish(ctx, virtual, read, write)
+	err = publish(ctx, virtual, read, write)
+	if !opts.lens {
+		return errors.Join(err, cleanup)
+	}
+	image, _, _ := unstructured.NestedString(hr.Object, "spec", "values", "plugins", pluginName, "image")
+	return errors.Join(err, syncLens(ctx, host, virtual, ns, image, base, cred.read))
 }
 
 func workloadData(name, base string, opts signals, cred credentials) (map[string]string, map[string]string) {
