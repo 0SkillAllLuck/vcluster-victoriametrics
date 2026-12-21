@@ -127,12 +127,41 @@ func (g grafana) restrictPlatform(ctx context.Context, named map[string]bool) er
 		if user.IsGrafanaAdmin {
 			continue
 		}
-		err := g.request(ctx, 0, http.MethodDelete, "/orgs/1/users/"+id, nil, nil)
-		if err != nil && !errors.Is(err, errNotFound) {
+		if err := g.removePlatformMember(ctx, id); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
+}
+
+func (g grafana) removePlatformMember(ctx context.Context, id string) error {
+	// An editor may have been promoted since the bulk listing. Grafana has
+	// no conditional DELETE, so keep the role check adjacent to the removal.
+	var memberships []struct {
+		OrgID int
+		Role  string
+	}
+	if err := g.request(ctx, 0, http.MethodGet, "/users/"+id+"/orgs", nil, &memberships); err != nil {
+		return err
+	}
+	for _, membership := range memberships {
+		if membership.OrgID != 1 {
+			continue
+		}
+		switch membership.Role {
+		case "Admin":
+			return nil
+		case "Editor", "Viewer", "None":
+			err := g.request(ctx, 0, http.MethodDelete, "/orgs/1/users/"+id, nil, nil)
+			if errors.Is(err, errNotFound) {
+				return nil
+			}
+			return err
+		default:
+			return fmt.Errorf("unrecognized platform role for user %s", id)
+		}
+	}
+	return nil
 }
 
 func (g grafana) managedOrgs(ctx context.Context) (map[string]int, error) {
