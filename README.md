@@ -10,6 +10,7 @@ a new tenant gets no routes, Grafana organization or workload credentials.
 | Option | Grafana datasource | Workload API | How the gateway scopes requests |
 | --- | --- | --- | --- |
 | `metrics` | Prometheus | PromQL and MetricsQL | Requires the host-assigned `host_tenant` label |
+| `lens` | None | Prometheus queries via the virtual Kubernetes Service proxy | Requires `metrics` and translates synced pod names and namespaces |
 | `logs` | VictoriaLogs | LogsQL | Matches the exact host namespace in the Kubernetes log stream |
 | `traces` | Jaeger | Services, operations, dependencies, search and trace lookup | Sets VictoriaTraces account and project headers |
 | `traceIngest` | None | OTLP/HTTP trace export | Requires `traces` and a separate write-only credential |
@@ -29,6 +30,7 @@ plugins:
     image: registry.example.org/platform/vcluster-victoriametrics:0.1.0
     config:
       metrics: true
+      lens: false
       logs: true
       traces: false
       traceIngest: false
@@ -78,6 +80,47 @@ and removal atomic.
 Use a trusted auth proxy that verifies the login, strips incoming identity
 headers and disables automatic signup. The companion pre-creates new users
 directly in their tenant with a random password and a placeholder email.
+
+## Lens Desktop
+
+Set both `metrics: true` and `lens: true` under the plugin's inline `config`
+on the host HelmRelease. Use a plugin image built from this revision that
+the tenant can pull. No additional Prometheus instance or storage is needed.
+
+In the virtual cluster, the plugin creates the `observability-system`
+namespace if needed, a ClusterIP Service named `victoria-metrics`, a proxy
+Deployment and its configuration Secret. The Service carries the
+`app.kubernetes.io/name=vmsingle` discovery label. If Lens does not detect
+it automatically, open the tenant's **Settings → Metrics**, select
+**VictoriaMetrics**, enter `observability-system/victoria-metrics:8428` as
+the Prometheus Service Address and leave the path prefix empty. Keep the
+built-in Prometheus installation off. See [Lens cluster metrics](https://docs.lenshq.io/k8slens/cluster/cluster-metrics/).
+
+Check the path from the tenant context after the first reconciliation and scrape.
+
+```sh
+kubectl get --raw '/api/v1/namespaces/observability-system/services/victoria-metrics:8428/proxy/api/v1/query?query=kube_pod_info'
+```
+
+The proxy matches virtual `namespace` and `pod` selectors against host pod
+annotations and restores the virtual names before grouping and joining.
+This covers shortened names and same-named pods in different namespaces.
+Only currently mapped pods are included. Historical data for deleted pods,
+series without pod labels and host-wide node totals are outside this view.
+Grafana, direct workload URLs and stored metrics keep their original labels.
+
+The syncer needs permission to list pods in its host namespace. Lens users
+need Service discovery and `get` and `create` on `services/proxy` in the
+virtual namespace. Treat that access as tenant-wide metrics access. Protect
+the proxy Secret as a tenant read credential. The gateway still enforces
+tenant scope. The proxy only accepts requests from the observed control-plane
+pod IPs, so the network must preserve the API proxy's source address.
+
+Mappings refresh on the normal one-minute loop plus Kubernetes Secret
+projection delay. The proxy stops serving after five minutes without a
+fresh snapshot. Disable `lens` before removing the plugin and allow one
+reconciliation for the Service and its dependents to be removed. The
+namespace is retained.
 
 ## Query from a workload
 
@@ -190,7 +233,7 @@ docker build -t vcluster-victoriametrics:local .
 ```
 
 The tests cover the vCluster v2 handshake, registration ownership, credential
-distribution, Grafana privileges and every combination of the four flags.
+distribution, Grafana privileges, the signal matrix and Lens opt-in.
 To run the optional Grafana tests, set `TEST_GRAFANA_PORT` and
 `TEST_GRAFANA_PASSWORD` for a **disposable localhost instance**. These tests
 modify users and memberships. Use `TEST_SIGNALS=true` with the VictoriaLogs
