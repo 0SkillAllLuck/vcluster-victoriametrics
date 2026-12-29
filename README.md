@@ -109,6 +109,13 @@ Only currently mapped pods are included. Historical data for deleted pods,
 series without pod labels and host-wide node totals are outside this view.
 Grafana, direct workload URLs and stored metrics keep their original labels.
 
+Each query carries the host names of the pods it selects, and VictoriaMetrics
+rejects queries over 16 KiB by default. A query without a pod or namespace
+filter therefore covers about 240 pods. Queries that group by namespace
+without pod, or pass either label to a label function, also carry the virtual
+names and cover about 75. Larger queries fail with status 413. Filter by
+namespace to stay below the limit.
+
 The syncer needs permission to list pods in its host namespace. Lens users
 need Service discovery and `get` and `create` on `services/proxy` in the
 virtual namespace. Treat that access as tenant-wide metrics access. Protect

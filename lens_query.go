@@ -4,10 +4,16 @@ import (
 	"errors"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 
 	mq "github.com/VictoriaMetrics/metricsql"
 )
+
+// VictoriaMetrics rejects longer queries unless -search.maxQueryLen is raised.
+const maxQueryLen = 16 << 10
+
+var errQueryTooLarge = errors.New("metrics query too large after pod name translation")
 
 type podIdentity struct {
 	Host, Namespace, Pod string
@@ -80,40 +86,68 @@ func labelFunc(fn string, input mq.Expr, args ...string) mq.Expr {
 	return f
 }
 
-// Restore both labels together before grouping or joining. Slash cannot
-// occur in a Kubernetes object name, so the intermediate pair is unambiguous.
-func (pods podIndex) translate(input mq.Expr, m *mq.MetricExpr) (mq.Expr, error) {
-	matched, err := pods.selector(m)
+// rewriter collects WITH definitions so that a pod list used by several
+// selectors is only sent once.
+type rewriter struct {
+	pods   podIndex
+	inline bool // Translate names in the query instead of in the response.
+	hosts  []string
+	names  []string
+}
+
+func define(defs *[]string, name, body string) string {
+	i := slices.Index(*defs, body)
+	if i < 0 {
+		i = len(*defs)
+		*defs = append(*defs, body)
+	}
+	return name + strconv.Itoa(i)
+}
+
+func (rw *rewriter) translate(input mq.Expr, m *mq.MetricExpr) (mq.Expr, error) {
+	matched, err := rw.pods.selector(m)
 	if err != nil || len(matched) == 0 {
 		return input, err
 	}
+	for _, filters := range m.LabelFilterss {
+		// selector dropped every caller-supplied pod filter and appended its own.
+		f := &filters[len(filters)-1]
+		f.Value = define(&rw.hosts, "lens_hosts_", f.Value)
+	}
+	if !rw.inline {
+		return input, nil
+	}
+	// Restore both labels together before grouping or joining. Slash cannot
+	// occur in a Kubernetes object name, so the intermediate pair is unambiguous.
 	args := []string{"pod"}
 	for _, p := range matched {
 		args = append(args, p.Host, p.Namespace+"/"+p.Pod)
 	}
-	pair := labelFunc("label_map", input, args...)
+	pair := labelFunc("label_map", &mq.MetricExpr{LabelFilterss: [][]mq.LabelFilter{{{Label: "__name__", Value: "q"}}}}, args...)
 	ns := labelFunc("label_replace", pair, "namespace", "$1", "pod", "([^/]+)/.*")
-	return labelFunc("label_replace", ns, "pod", "$1", "pod", ".*/(.*)"), nil
+	body := labelFunc("label_replace", ns, "pod", "$1", "pod", ".*/(.*)")
+	name := define(&rw.names, "lens_names_", string(body.AppendString(nil)))
+	return &mq.FuncExpr{Name: name, Args: []mq.Expr{input}}, nil
 }
 
-func (pods podIndex) rewrite(e mq.Expr) (mq.Expr, error) {
+func (rw *rewriter) rewrite(e mq.Expr) (mq.Expr, error) {
 	var args []mq.Expr
 	var err error
 	switch x := e.(type) {
 	case *mq.MetricExpr:
-		return pods.translate(x, x)
+		return rw.translate(x, x)
 	case *mq.AggrFuncExpr:
 		args = x.Args
 	case *mq.BinaryOpExpr:
-		x.Left, err = pods.rewrite(x.Left)
+		x.Left, err = rw.rewrite(x.Left)
 		if err == nil {
-			x.Right, err = pods.rewrite(x.Right)
+			x.Right, err = rw.rewrite(x.Right)
 		}
 	case *mq.RollupExpr:
 		if m, ok := x.Expr.(*mq.MetricExpr); ok {
-			return pods.translate(e, m)
+			return rw.translate(e, m)
 		}
-		x.Expr, err = pods.rewrite(x.Expr)
+		x.Expr, err = rw.rewrite(x.Expr)
 	case *mq.FuncExpr:
 		// Keep rate(counter[5m]) on the raw samples. Wrapping the counter
 		// itself would turn the range selector into a resampled subquery.
@@ -123,17 +157,17 @@ func (pods podIndex) rewrite(e mq.Expr) (mq.Expr, error) {
 				if i == idx {
 					continue
 				}
-				x.Args[i], err = pods.rewrite(a)
+				x.Args[i], err = rw.rewrite(a)
 				if err != nil {
 					return nil, err
 				}
 			}
-			return pods.translate(x, metric)
+			return rw.translate(x, metric)
 		}
 		args = x.Args
 	}
 	for i, a := range args {
-		args[i], err = pods.rewrite(a)
+		args[i], err = rw.rewrite(a)
 		if err != nil {
 			return nil, err
 		}
@@ -141,20 +175,73 @@ func (pods podIndex) rewrite(e mq.Expr) (mq.Expr, error) {
 	return e, err
 }
 
-func (pods podIndex) query(q string) (string, error) {
+// query returns the upstream query and whether the names in its response
+// still have to be translated.
+func (pods podIndex) query(q string) (string, bool, error) {
 	e, err := mq.Parse(q)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	e, err = pods.rewrite(e)
+	rw := rewriter{pods: pods, inline: !pods.deferrable(e)}
+	e, err = rw.rewrite(e)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
-	out := e.AppendString(nil)
-	if len(out) > 256<<10 {
-		return "", errors.New("query too large")
+	out := string(e.AppendString(nil))
+	var defs []string
+	for i, pattern := range rw.hosts {
+		name := "lens_hosts_" + strconv.Itoa(i)
+		// Quotes in caller strings are escaped, so this only matches our filters.
+		out = strings.ReplaceAll(out, `pod=~"`+name+`"`, "pod=~"+name)
+		defs = append(defs, name+"="+strconv.Quote(pattern))
 	}
-	return string(out), nil
+	for i, body := range rw.names {
+		defs = append(defs, "lens_names_"+strconv.Itoa(i)+"(q)="+body)
+	}
+	if len(defs) > 0 {
+		out = "WITH (" + strings.Join(defs, ",") + ") " + out
+	}
+	if len(out) > maxQueryLen {
+		return "", false, errQueryTooLarge
+	}
+	return out, !rw.inline, nil
+}
+
+// deferrable reports whether evaluating e on host names and translating the
+// response gives the same result as translating first. Host pod names are
+// unique within a tenant, so they can stand in for a namespace and pod pair,
+// but the host namespace alone says nothing about the virtual one.
+func (pods podIndex) deferrable(e mq.Expr) bool {
+	names := make(map[string]struct{}, len(pods))
+	for _, p := range pods {
+		names[p.Pod] = struct{}{}
+	}
+	unique := len(names) == len(pods)
+	ok := true
+	mq.VisitAll(e, func(e mq.Expr) {
+		switch x := e.(type) {
+		case *mq.AggrFuncExpr:
+			ok = ok && pairs(x.Modifier, unique)
+		case *mq.BinaryOpExpr:
+			ok = ok && pairs(x.GroupModifier, unique) && pairs(x.JoinModifier, false) && x.JoinModifierPrefix == nil
+		case *mq.FuncExpr:
+			ok = ok && !strings.EqualFold(x.Name, "drop_common_labels")
+		case *mq.StringExpr:
+			// Label functions name the labels they read or write.
+			ok = ok && x.S != "pod" && x.S != "namespace"
+		}
+	})
+	return ok
+}
+
+// pairs reports whether a modifier keeps or drops namespace and pod together.
+// Keeping only pod is equivalent when no two namespaces share a pod name.
+func pairs(m mq.ModifierExpr, unique bool) bool {
+	pod, ns := slices.Contains(m.Args, "pod"), slices.Contains(m.Args, "namespace")
+	if op := strings.ToLower(m.Op); op == "without" || op == "ignoring" {
+		pod, ns = !pod, !ns
+	}
+	return pod == ns || pod && unique
 }
 
 func rollupMetric(f *mq.FuncExpr) (int, *mq.MetricExpr) {

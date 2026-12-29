@@ -77,6 +77,7 @@ func (cfg *lensConfig) serve(client *http.Client, w http.ResponseWriter, r *http
 	}
 	path := r.URL.Path
 	label := ""
+	translate := false
 	params := url.Values{}
 	for _, key := range []string{"start", "end", "time", "step", "timeout", "limit"} {
 		if value := r.Form.Get(key); value != "" {
@@ -85,12 +86,17 @@ func (cfg *lensConfig) serve(client *http.Client, w http.ResponseWriter, r *http
 	}
 	switch {
 	case path == "/api/v1/query" || path == "/api/v1/query_range":
-		query, err := cfg.Pods.query(r.Form.Get("query"))
+		query, deferred, err := cfg.Pods.query(r.Form.Get("query"))
+		if errors.Is(err, errQueryTooLarge) {
+			http.Error(w, err.Error(), http.StatusRequestEntityTooLarge)
+			return
+		}
 		if err != nil {
 			http.Error(w, "invalid metrics query", http.StatusBadRequest)
 			return
 		}
 		params.Set("query", query)
+		translate = deferred
 	case path == "/api/v1/series" || path == "/api/v1/labels" || labelValues.MatchString(path):
 		// Fetch distinct physical pod names instead of all matching time series.
 		if path == "/api/v1/label/namespace/values" || path == "/api/v1/label/pod/values" {
@@ -119,6 +125,12 @@ func (cfg *lensConfig) serve(client *http.Client, w http.ResponseWriter, r *http
 	if path == "/api/v1/series" || label != "" {
 		if err := cfg.Pods.series(w, resp.Body, label); err != nil {
 			http.Error(w, "invalid series response", http.StatusBadGateway)
+		}
+		return
+	}
+	if translate {
+		if err := cfg.Pods.results(w, resp.Body); err != nil {
+			http.Error(w, "invalid query response", http.StatusBadGateway)
 		}
 		return
 	}
@@ -160,11 +172,63 @@ func (pods podIndex) matches(params url.Values, selectors []string) error {
 	return nil
 }
 
-func (pods podIndex) series(w io.Writer, r io.Reader, label string) error {
+func (pods podIndex) byHost() map[string]podIdentity {
 	index := make(map[string]podIdentity, len(pods))
 	for _, p := range pods {
 		index[p.Host] = p
 	}
+	return index
+}
+
+// results restores the virtual names in a query response. Samples and fields
+// it does not know, such as stats and warnings, pass through unchanged.
+func (pods podIndex) results(w io.Writer, r io.Reader) error {
+	var body, data map[string]json.RawMessage
+	if err := json.NewDecoder(io.LimitReader(r, 16<<20)).Decode(&body); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(body["data"], &data); err != nil {
+		return err
+	}
+	// Scalars and strings have no labels.
+	if kind := string(data["resultType"]); kind != `"vector"` && kind != `"matrix"` {
+		return json.NewEncoder(w).Encode(body)
+	}
+	var rows []map[string]json.RawMessage
+	if err := json.Unmarshal(data["result"], &rows); err != nil {
+		return err
+	}
+	index := pods.byHost()
+	for _, row := range rows {
+		var metric map[string]string
+		if err := json.Unmarshal(row["metric"], &metric); err != nil {
+			return err
+		}
+		p, ok := index[metric["pod"]]
+		if !ok {
+			continue
+		}
+		metric["pod"] = p.Pod
+		if _, ok := metric["namespace"]; ok {
+			metric["namespace"] = p.Namespace
+		}
+		var err error
+		if row["metric"], err = json.Marshal(metric); err != nil {
+			return err
+		}
+	}
+	var err error
+	if data["result"], err = json.Marshal(rows); err != nil {
+		return err
+	}
+	if body["data"], err = json.Marshal(data); err != nil {
+		return err
+	}
+	return json.NewEncoder(w).Encode(body)
+}
+
+func (pods podIndex) series(w io.Writer, r io.Reader, label string) error {
+	index := pods.byHost()
 	decoder := json.NewDecoder(io.LimitReader(r, 16<<20))
 	if label != "" {
 		var result struct{ Data []string }
